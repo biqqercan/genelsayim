@@ -252,7 +252,7 @@
                 });
 
                 if(error) throw error;
-                alert(`✅ BAŞARILI! Toplam ${eklenenCount} ürün sisteme yüklendi.\nPersonellerin cihazları sayfayı yenilediklerinde veya açtıklarında bu listeyi otomatik çekecek.`);
+                alert(`✅ BAŞARILI! Toplam ${eklenenCount} ürün sisteme yüklendi.\nYeni listeyi hemen almak için terminalde Stok Listesini Yenile düğmesine basın. Terminal, cihazdaki liste beş dakikadan eskiyse açılışta listeyi otomatik yeniler.`);
                 
             } catch (err) {
                 console.error(err);

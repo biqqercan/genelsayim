@@ -61,7 +61,8 @@
         </div>
 
         <button id="btnBasla" class="btn btn-primary" onclick="sayimaBasla()" disabled>⏳ Sistem Hazırlanıyor...</button>
-        <div id="syncStatus">Stok verileri kontrol ediliyor...</div>
+        <div id="syncStatus" role="status">Stok verileri kontrol ediliyor...</div>
+        <button type="button" id="btnStokYenile" class="btn btn-manual" disabled>Stok Listesini Yenile</button>
     </div>
 
     <!-- ADIM 2: KÖR SAYIM EKRANI -->
@@ -94,7 +95,15 @@
     const supabaseKey = 'sb_publishable_FdqsDI_9kCgiO9OAay3Pdg_RBn7JnmF'; 
     const supabase = createClient(supabaseUrl, supabaseKey);
 
-    let offlineStok = JSON.parse(localStorage.getItem('ambarStok')) || {};
+    const stokOnbellekAdi = 'ambar-sayim-stok-v1';
+    const stokOnbellekAdresi = new URL('.stok-onbellegi', window.location.href).href;
+    const stokGecerlilikSuresi = 5 * 60 * 1000;
+    const stokTekrarBeklemeSuresi = 30 * 1000;
+    const btnBasla = document.getElementById('btnBasla');
+    const btnStokYenile = document.getElementById('btnStokYenile');
+    const syncStatus = document.getElementById('syncStatus');
+
+    let stok = { urunler: {}, guncellendi: 0 };
     let okunanUrunler = {}; 
     let seciliPersonel = "";
     let seciliLokasyon = "";
@@ -102,37 +111,114 @@
     const playSuccess = () => { const a = new AudioContext(); const o = a.createOscillator(); const g = a.createGain(); o.connect(g); g.connect(a.destination); o.frequency.value = 900; g.gain.exponentialRampToValueAtTime(0.0001, a.currentTime + 0.1); o.start(); o.stop(a.currentTime + 0.1); };
     const playError = () => { const a = new AudioContext(); const o = a.createOscillator(); const g = a.createGain(); o.connect(g); g.connect(a.destination); o.frequency.value = 150; o.type = 'sawtooth'; g.gain.exponentialRampToValueAtTime(0.0001, a.currentTime + 0.5); o.start(); o.stop(a.currentTime + 0.5); };
 
-    // OTOMATİK SENKRONİZASYON (Sayfa açılır açılmaz çalışır)
-    async function otomatikStokGuncelle() {
-        const btnBasla = document.getElementById('btnBasla');
-        const syncStatus = document.getElementById('syncStatus');
-
-        if (navigator.onLine) {
-            try {
-                const { data, error } = await supabase.from('magaza_sayim_onay').select('urunler').eq('id', 'SISTEM_STOK_LISTESI').single();
-                if (!error && data && data.urunler) {
-                    offlineStok = data.urunler;
-                    localStorage.setItem('ambarStok', JSON.stringify(offlineStok));
-                    syncStatus.innerText = `✅ Stoklar Güncel (${Object.keys(offlineStok).length} Ürün)`;
-                    syncStatus.style.color = "var(--success)";
-                } else {
-                    syncStatus.innerText = "⚠️ Sunucuda stok bulunamadı, mevcut hafıza kullanılacak.";
-                }
-            } catch (err) {
-                syncStatus.innerText = "Bağlantı zayıf, mevcut cihaz hafızası kullanılacak.";
-            }
-        } else {
-            syncStatus.innerText = `Cihaz çevrimdışı. Mevcut hafızayla (${Object.keys(offlineStok).length} ürün) sayım yapılacak.`;
-            syncStatus.style.color = "#ff9800";
-        }
-
-        // Kontrol bittikten sonra butonu aktif et
-        btnBasla.innerText = "Sayıma Başla 🚀";
-        btnBasla.disabled = false;
+    function stokListesiGecerli(urunler) {
+        return urunler !== null && typeof urunler === 'object' && !Array.isArray(urunler);
     }
 
-    // Ekran yüklenir yüklenmez senkronizasyonu başlat
-    window.onload = otomatikStokGuncelle;
+    function yerelStokOku(anahtar) {
+        try {
+            return JSON.parse(localStorage.getItem(anahtar));
+        } catch {
+            return null;
+        }
+    }
+
+    async function cihazStogunuOku() {
+        let onbellekKaydi;
+        try {
+            const yanit = await caches.match(stokOnbellekAdresi, { cacheName: stokOnbellekAdi });
+            onbellekKaydi = await yanit?.json();
+        } catch {
+            // Cache Storage kullanılamazsa yerel depoya bak.
+        }
+
+        const yerelKayit = yerelStokOku(stokOnbellekAdi);
+        if (stokListesiGecerli(yerelKayit?.urunler) &&
+            (!stokListesiGecerli(onbellekKaydi?.urunler) || yerelKayit.guncellendi > onbellekKaydi.guncellendi)) {
+            return yerelKayit;
+        }
+        if (stokListesiGecerli(onbellekKaydi?.urunler)) return onbellekKaydi;
+
+        const eskiListe = yerelStokOku('ambarStok');
+        return stokListesiGecerli(eskiListe) ? { urunler: eskiListe, guncellendi: 0 } : stok;
+    }
+
+    async function cihazStogunuKaydet() {
+        const icerik = JSON.stringify(stok);
+        try {
+            const depo = await caches.open(stokOnbellekAdi);
+            await depo.put(stokOnbellekAdresi, new Response(icerik));
+            return;
+        } catch {
+            // Cache Storage kullanılamıyorsa yerel depoyu dene.
+        }
+        try {
+            localStorage.setItem(stokOnbellekAdi, icerik);
+        } catch {
+            // Depo kotası dolsa da bu oturumda indirilen liste kullanılabilir.
+        }
+    }
+
+    function stokIstegiBaslatilabilir(elle) {
+        try {
+            const simdi = Date.now();
+            const anahtar = `${stokOnbellekAdi}-son-deneme`;
+            const sonDeneme = Number(localStorage.getItem(anahtar));
+            if (!elle && simdi >= sonDeneme && simdi - sonDeneme < stokTekrarBeklemeSuresi) return false;
+            localStorage.setItem(anahtar, String(simdi));
+        } catch {
+            // Yerel depo kapalıysa bu oturumdaki yenileme düğmesi yine çalışır.
+        }
+        return true;
+    }
+
+    function cihazStokDurumu() {
+        const adet = Object.keys(stok.urunler).length;
+        return adet ? `Cihazdaki liste kullanılacak (${adet} ürün).` : 'Cihazda stok listesi yok. Bağlantı geldiğinde listeyi yenileyin.';
+    }
+
+    async function stokGuncelle(elle = false) {
+        btnStokYenile.disabled = true;
+        btnBasla.disabled = true;
+        syncStatus.style.color = '';
+        syncStatus.innerText = 'Stok verileri kontrol ediliyor...';
+
+        try {
+            const stokYasi = Date.now() - stok.guncellendi;
+            if (!navigator.onLine) {
+                syncStatus.innerText = `Cihaz çevrimdışı. ${cihazStokDurumu()}`;
+            } else if (!elle && stokYasi >= 0 && stokYasi < stokGecerlilikSuresi) {
+                syncStatus.innerText = cihazStokDurumu();
+            } else if (!stokIstegiBaslatilabilir(elle)) {
+                syncStatus.innerText = cihazStokDurumu();
+            } else {
+                const iptal = new AbortController();
+                const zamanAsimi = setTimeout(() => iptal.abort(), 10_000);
+                try {
+                    const { data, error } = await supabase.from('magaza_sayim_onay')
+                        .select('urunler').eq('id', 'SISTEM_STOK_LISTESI').abortSignal(iptal.signal).single();
+                    if (error || !stokListesiGecerli(data?.urunler)) throw error ?? new Error('Stok listesi bulunamadı');
+                    stok = { urunler: data.urunler, guncellendi: Date.now() };
+                    await cihazStogunuKaydet();
+                    const adet = Object.keys(stok.urunler).length;
+                    syncStatus.innerText = adet ? `✅ Stok listesi güncellendi (${adet} ürün).` : 'Sunucudaki stok listesi boş.';
+                    if (adet) syncStatus.style.color = 'var(--success)';
+                } finally {
+                    clearTimeout(zamanAsimi);
+                }
+            }
+        } catch {
+            syncStatus.innerText = `Stok listesi yenilenemedi. ${cihazStokDurumu()}`;
+        } finally {
+            btnBasla.innerText = 'Sayıma Başla 🚀';
+            btnBasla.disabled = Object.keys(stok.urunler).length === 0;
+            btnStokYenile.disabled = false;
+        }
+    }
+
+    btnStokYenile.addEventListener('click', () => stokGuncelle(true));
+    stok = await cihazStogunuOku();
+    stokGuncelle();
 
     window.sayimaBasla = () => {
         seciliPersonel = document.getElementById('personelAd').value.trim();
@@ -142,8 +228,8 @@
             alert("Lütfen Personel Adı ve Lokasyon bilgilerini doldurun!");
             return;
         }
-        if(Object.keys(offlineStok).length === 0) {
-            alert("⚠️ DİKKAT: Cihaz hafızasında stok listesi yok! Lütfen internete bağlanıp sayfayı yenileyin.");
+        if(Object.keys(stok.urunler).length === 0) {
+            alert("⚠️ Cihazda stok listesi yok. İnternete bağlanıp Stok Listesini Yenile düğmesine basın.");
             return;
         }
 
@@ -177,7 +263,7 @@
     function islemeAl(b) {
         if(!b) return;
         const fbBox = document.getElementById('feedbackBox');
-        let urun = offlineStok[b];
+        let urun = stok.urunler[b];
         
         if(!urun) {
             playError();
